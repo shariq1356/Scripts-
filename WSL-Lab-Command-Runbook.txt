@@ -1,0 +1,445 @@
+WSL DEVOPS LAB — COMMENTED COMMAND RUNBOOK
+
+Run Windows commands in PowerShell and Linux commands in Ubuntu WSL
+as shariq. Lines beginning with # explain the commands. Use the
+installation sections for a fresh machine. Use section 6 to start
+your existing lab. Passwords, API tokens and private keys are omitted.
+
+CLONE THE SCRIPTS REPOSITORY
+
+In Ubuntu WSL, clone once and keep default.conf alongside the scripts:
+
+  git clone https://github.com/shariq1356/Scripts-.git
+  cd Scripts-
+
+Run the launcher, stop, verification and proxy-edit commands in this
+runbook from that directory. In a second Ubuntu terminal, change into
+the same checkout before running a relative command. If moving from an
+existing Desktop launcher, stop the Desktop copy before starting this one.
+
+1. COMMANDS YOU SHOWED IN CHAT
+
+  # Scale the live Deployment and watch pods start or stop.
+  minikube kubectl -- -n theog-gtr scale deployment/theog-gtr --replicas=3
+  minikube kubectl -- -n theog-gtr get pods -w
+
+  # This was the failed attempt to stop all containers.
+  docker stop $(docker ps -a)
+
+  # Corrected version. Stop Kubernetes through Minikube first.
+  minikube -p minikube stop
+  docker ps -q | xargs -r docker stop
+
+  # Read the old greeting-service container's error and its Dockerfile.
+  docker logs 72095ee2f7a5
+  cat Dockerfile
+
+This records commands visible in chat, rather than a full shell-history
+export. You also reported connecting the Jenkins agent and adding the
+Harbor credential through the UI. Argo CD reverted the manual scaling
+until we set replicas: 3 in deploy/theog-gtr/app.yaml in Git.
+
+2. UBUNTU WSL AND DOCKER ENGINE
+
+In administrator PowerShell on a fresh machine:
+
+  # Install Ubuntu and Windows virtualization support. Restart if prompted.
+  wsl --install -d Ubuntu-24.04
+
+After creating the Linux user in Ubuntu, check from PowerShell:
+
+  # Confirm the WSL version and select the regular Linux user.
+  wsl --list --verbose
+  wsl --manage Ubuntu-24.04 --set-default-user shariq
+
+On this PC the online installer hit a DNS error. We installed the
+signed WSL MSI, enabled Virtual Machine Platform, restarted Windows,
+then registered a verified image with:
+  wsl --install --from-file <local-image.wsl> --no-launch
+
+In Ubuntu, install prerequisites and register Docker's apt repository.
+Paste the block as shown, with EOF at the start of its line.
+
+sudo apt update
+sudo apt install -y ca-certificates curl
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+
+  # Install Docker and the Compose and Buildx CLI plugins.
+  sudo apt update
+  sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  sudo systemctl enable --now docker
+
+  # Add the regular account to the Docker group and open a fresh shell.
+  sudo usermod -aG docker shariq
+
+  # Verify the Docker client can reach the daemon and run a container.
+  docker version
+  docker run --rm hello-world
+
+The Windows-side equivalent used in this lab was:
+  wsl -d Ubuntu-24.04 -u root --exec /usr/sbin/usermod -aG docker shariq
+
+3. MINIKUBE AND JENKINS
+
+Download and checksum-verify the Linux Minikube v1.39.0 binary from
+the official release, then install it and start the cluster:
+
+  # Install the verified amd64 binary on the Ubuntu PATH.
+  sudo install -m 0755 minikube-linux-amd64 /usr/local/bin/minikube
+
+  # Docker hosts the node. containerd runs the Kubernetes pods inside it.
+  minikube start -p minikube --driver=docker --container-runtime=containerd --kubernetes-version=v1.37.0
+  minikube kubectl -- get nodes
+
+  # Publish Jenkins at WSL localhost and persist data in a named volume.
+  docker run -d --name jenkins --restart unless-stopped \
+    -p 127.0.0.1:8080:8080 -v jenkins_home:/var/jenkins_home \
+    jenkins/jenkins:lts-jdk21
+
+  # Read the initial unlock password privately, if it still exists.
+  docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword
+
+Open http://localhost:8080, install the suggested plugins and create
+the admin account. Install openjdk-21-jre-headless in Ubuntu for the
+agent. In Jenkins create a permanent node and label it wsl-minikube.
+Use /home/shariq/jenkins-agent as the remote root and start the agent
+with the WebSocket command shown on its node page. Keep the agent
+secret private. The launcher starts the controller; launch the build
+agent separately when you need to run jobs.
+4. HARBOR REGISTRY
+
+The full certificate, relay and node trust commands are in 05-Harbor.txt
+under Desktop > WSL Docker Minikube Guides. The installation sequence:
+
+  # Download the Harbor v2.15.5 online installer and check the hash.
+  curl -fLO https://github.com/goharbor/harbor/releases/download/v2.15.5/harbor-online-installer-v2.15.5.tgz
+  echo "6b3aa89c868d975549be7dad7238bf1f674fc248711a0913b42d65832f589b7d  harbor-online-installer-v2.15.5.tgz" | sha256sum -c -
+
+  # On a fresh host, unpack and configure Harbor after the hash passes.
+  sudo tar -xzf harbor-online-installer-v2.15.5.tgz -C /opt
+  cd /opt/harbor
+  sudo cp harbor.yml.tmpl harbor.yml
+  sudo chmod 600 harbor.yml
+  sudoedit harbor.yml
+
+Set hostname to localhost, HTTP port to 8088, HTTPS port to 8443 and
+data_volume to /var/lib/harbor. Configure separate admin and database
+passwords and an HTTPS certificate valid for localhost and
+host.minikube.internal. Follow the Harbor guide to generate that TLS
+certificate. Leave external_url commented for this local topology.
+
+  # Render Compose and restrict the Harbor proxy to loopback.
+  sudo ./prepare
+  sudoedit docker-compose.yml
+
+Set the proxy mappings to "127.0.0.1:8088:8080" and
+"127.0.0.1:8443:8443". Reapply these mappings if you rerun prepare.
+
+  # Launch all Harbor services and trust its CA for Docker pushes.
+  sudo docker compose up -d
+  sudo install -D -m 0644 /opt/harbor/tls/ca.crt /etc/docker/certs.d/localhost:8443/ca.crt
+  curl --cacert /etc/docker/certs.d/localhost:8443/ca.crt https://localhost:8443/api/v2.0/health
+
+Create private Harbor project theog-gtr. Create a robot with push and
+pull permissions for Jenkins and store it as harbor-theog-gtr in
+Jenkins Credentials. Create a separate pull-only robot for Kubernetes.
+On this machine Harbor's systemd relay forwards node traffic from
+host.minikube.internal:8443 to the WSL loopback listener. Containerd
+trusts Harbor's CA at /etc/containerd/certs.d/host.minikube.internal:8443.
+The full relay and CA setup is in 05-Harbor.txt.
+
+5. ARGO CD AND THE GT-R PIPELINE
+
+  # Install Argo CD into the existing cluster and verify readiness.
+  minikube kubectl -- create namespace argocd
+  minikube kubectl -- apply --server-side --force-conflicts -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.4/manifests/install.yaml
+  minikube kubectl -- -n argocd wait --for=condition=Available deployment --all --timeout=8m
+  minikube kubectl -- -n argocd get pods
+
+  # Retrieve the initial admin password privately, if it still exists.
+  minikube kubectl -- -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d; echo
+
+The Jenkins theog-gtr job reads Jenkinsfile from the public GitHub
+review branch ci/jenkins-harbor. It checks out code, builds with Docker,
+runs the existing tests during the image build, tags the image by Git
+commit SHA and pushes to localhost:8443/theog-gtr/theog-gtr. The first
+successful run was Jenkins build #1. Jenkins publishes the image.
+Argo CD deploys the digest pinned in Git.
+
+  # Clone the review branch with the deployment and Argo CD definitions.
+  git clone --branch ci/jenkins-harbor https://github.com/shariq1356/theOG-GTR.git
+  cd theOG-GTR
+
+  # Prepare the workload namespace.
+  minikube kubectl -- create namespace theog-gtr
+
+Follow 06-Argo-CD.txt in the Desktop guides folder to create the
+harbor-pull secret with the pull-only robot. Then apply the GitOps
+definition and verify the resulting workload:
+
+  minikube kubectl -- apply -f argocd/theog-gtr.yaml
+  minikube kubectl -- -n argocd get application theog-gtr
+  minikube kubectl -- -n theog-gtr get deployment,pods,svc
+
+For a new release, commit the new image digest to
+deploy/theog-gtr/app.yaml. For a lasting scale change, edit replicas
+in the same manifest and let Argo CD sync.
+6. START THE EXISTING LAB AND OPEN THE FIXED PORTS
+
+  # Run in Ubuntu. Keep the terminal open while using the HTTPS names.
+  bash ./start-local-lab.sh
+
+The launcher starts Docker if needed, restores Harbor with Compose,
+starts Jenkins, and starts the existing Minikube profile. It runs the
+Kubernetes forwards and a local Nginx HTTPS reverse proxy on port 443.
+It creates a dedicated local CA and installs the Argo server key pair
+as the Kubernetes secret argocd-server-tls. The proxy validates the
+upstream Argo and Harbor certificates. It may ask for sudo on startup.
+
+Nginx routes are in default.conf beside start-local-lab.sh. Edit that file
+to change the site routing, then stop and start the lab to load it.
+
+FRIENDLY HTTPS NAME          DIRECT LOCAL PORT AND PURPOSE
+jenkins.localhost            8080, Docker port mapping
+harbor.localhost             8443, Docker HTTPS mapping and registry
+                             8088, Harbor HTTP redirect
+argocd.localhost             8081, Kubernetes HTTPS port-forward
+dashboard.localhost          35593, kubectl dashboard proxy
+gtr.localhost                8082, GT-R Kubernetes port-forward
+
+Use https:// before the friendly names. To use a friendly name without
+a browser certificate warning, trust the launcher CA once in Windows.
+The public CA is in /home/shariq/.local/state/wsl-local-lab/ca.crt.
+Follow Local-Lab-Launcher.txt for Windows import instructions. The .localhost
+names only refer to this PC. Certbot was installed in Ubuntu, but no
+public certificate was issued for these localhost names.
+
+You can open individual endpoints manually instead of using the
+launcher. Run each needed command in its own Ubuntu terminal. Use one
+method per port to avoid conflicts.
+
+  # Argo CD HTTPS. The home page is https://localhost:8081/.
+  minikube kubectl -- -n argocd port-forward --address 127.0.0.1 svc/argocd-server 8081:443
+
+  # Print the full Dashboard URL with a fixed port.
+  minikube dashboard --url --port=35593
+
+  # GT-R demo. Open http://localhost:8082/.
+  minikube kubectl -- -n theog-gtr port-forward --address 127.0.0.1 svc/theog-gtr 8082:80
+
+Use localhost:8443 for Jenkins image pushes. Use the configured
+host.minikube.internal:8443 endpoint in Kubernetes manifests.
+The friendly Harbor URL is for the web UI.
+
+7. INSPECT, STOP AND RESTART
+
+  # Establish whether the failure is Docker, Kubernetes or port binding.
+  systemctl is-active docker
+  docker ps -a
+  minikube -p minikube status
+  ss -ltn
+
+  # Inspect the app and follow its logs.
+  minikube kubectl -- -n theog-gtr get pods -o wide
+  minikube kubectl -- -n theog-gtr logs deployment/theog-gtr --tail=100 -f
+  minikube kubectl -- -n theog-gtr describe pod <pod-name>
+
+  # Check Harbor independently of its browser certificate trust.
+  curl --cacert /etc/docker/certs.d/localhost:8443/ca.crt https://localhost:8443/api/v2.0/health
+
+  # Stop the launcher, proxy, Minikube, Jenkins, and Harbor without deleting data.
+  bash ./stop-local-lab.sh
+
+  # For a manual stop, first press Ctrl+C in the launcher terminal.
+  # Stop each backing service while retaining its data.
+  minikube -p minikube stop
+  docker stop jenkins
+  sudo docker compose -f /opt/harbor/docker-compose.yml stop
+
+Run the launcher again to restore the same ports. The cold-start
+rehearsal returned HTTP 200 for all five endpoints from Windows,
+and Argo CD showed Synced / Healthy with 3/3 GT-R replicas ready.
+
+OTHER WORK IN THIS SESSION
+
+Spring Boot greeting-service: the Dockerfile was repaired in
+/home/shariq/greeting-service. To rebuild and run the verified image:
+
+  cd ~/greeting-service
+  docker build -t greeting-service:fixed .
+  docker run --rm -d --name greeting-service -p 127.0.0.1:9090:9090 greeting-service:fixed
+  curl -f http://localhost:9090/greeting
+
+Terraform: the separate demo folder contains Azure dev/prod, OCI staging,
+reusable modules, placeholder inputs and mock validation tests.
+See terraform/README.txt in the Desktop guides folder or the emailed ZIP.
+Terraform validation created no cloud infrastructure.
+
+Existing companion guides are in Desktop > WSL Docker Minikube Guides.
+
+
+8. VERIFY A COMPLETE STOP AND RESTART
+--------------------------------------
+
+AUTOMATED RESTART TEST
+
+Run this in an interactive Ubuntu WSL shell as shariq, with the
+existing lab and its HTTPS launcher running:
+
+  bash ./verify-local-lab.sh
+
+Expect a brief outage. Enter your sudo password if prompted. The script
+captures a baseline, runs stop-local-lab.sh, checks that the lab
+listeners and containers stopped, runs start-local-lab.sh in the
+background, then compares persistent container IDs, volumes, Kubernetes
+object UIDs, Jenkins build #1 and the original Harbor digest. It checks
+all five HTTPS URLs from Windows using the lab CA and verifies three
+ready pods and Argo CD health. The lab remains running on success.
+Startup logs are in ~/.local/state/wsl-local-lab/verify-start.log.
+
+The Harbor digest query uses the admin password configured in Harbor's
+installation file without printing it. If you rotated that password,
+the script stops before the outage. Use the manual checks below with
+your current Harbor credential in that case.
+
+MANUAL RESTART TEST
+
+A. Capture the running lab's state in Ubuntu. Keep this terminal
+   open so the snapshot path and function are available later.
+
+  snapshot=$(mktemp -d)
+  lab_inventory() {
+    docker ps -a --format '{{.Names}} {{.ID}}' |
+      awk '$1 != "wsl-local-lab-proxy"' | sort
+    docker volume ls --format '{{.Name}}' | sort
+  }
+
+  lab_inventory > "$snapshot/before.txt"
+  minikube kubectl -- -n theog-gtr get deployment theog-gtr \
+    -o jsonpath='{.metadata.uid}' > "$snapshot/deployment.uid"
+  minikube kubectl -- -n argocd get application theog-gtr \
+    -o jsonpath='{.metadata.uid}' > "$snapshot/application.uid"
+
+   The HTTPS proxy is temporary and gets a new ID each time.
+
+B. Stop the lab in the same terminal and check that it is down.
+
+  bash ./stop-local-lab.sh
+
+  # Both Docker and the port check should produce no output.
+  docker ps --format '{{.Names}}'
+  ss -H -ltn | grep -E ':(443|8080|8081|8082|8088|8443|35593)[[:space:]]'
+
+  # Expected output: inactive.
+  systemctl is-active harbor-minikube.socket
+
+  # Expected: no differences in persistent container IDs or volume names.
+  lab_inventory > "$snapshot/stopped.txt"
+  diff -u "$snapshot/before.txt" "$snapshot/stopped.txt"
+
+   A grep exit status of 1 means no matching listeners. If a port still
+   appears, use ss -ltnp to identify its owner before restarting.
+
+C. Start the lab in a NEW Ubuntu terminal. Keep it open.
+
+  bash ./start-local-lab.sh
+
+   Wait for all five Ready lines. The startup and shutdown scripts may
+   prompt for your Ubuntu sudo password.
+
+D. Check all five HTTPS endpoints from Windows PowerShell. This uses
+   the lab CA for verification and pins the test requests to localhost.
+   The curl test does not add the CA to the Windows trust store.
+
+  $ca = Join-Path $env:TEMP 'wsl-local-lab-check-ca.crt'
+  wsl -d Ubuntu-24.04 --exec cat /home/shariq/.local/state/wsl-local-lab/ca.crt |
+    Set-Content -LiteralPath $ca -Encoding ascii
+  foreach ($spec in 'jenkins /login','harbor /api/v2.0/health',
+      'argocd /api/version','dashboard /','gtr /') {
+    $name,$route = $spec.Split(' ',2)
+    curl.exe --noproxy '*' --ssl-revoke-best-effort --cacert $ca `
+      --resolve "${name}.localhost:443:127.0.0.1" -fsSL --max-time 8 `
+      -o NUL -w "$name %{http_code}\n" "https://$name.localhost$route"
+    if ($LASTEXITCODE -ne 0) { throw "HTTPS check failed for $name" }
+  }
+
+   Expected: all five lines return 200. Browser trust is a separate
+   check. See Local-Lab-Launcher.txt for the one-time CA import.
+
+E. Verify the original objects and data in the FIRST Ubuntu terminal.
+
+  # Both comparisons should produce no differences.
+  minikube kubectl -- -n theog-gtr get deployment theog-gtr \
+    -o jsonpath='{.metadata.uid}' | diff -u "$snapshot/deployment.uid" -
+  minikube kubectl -- -n argocd get application theog-gtr \
+    -o jsonpath='{.metadata.uid}' | diff -u "$snapshot/application.uid" -
+
+  # Expected: three ready replicas and Synced / Healthy.
+  minikube kubectl -- -n theog-gtr get deployment theog-gtr
+  minikube kubectl -- -n argocd get application theog-gtr
+
+  # Expected: the original Jenkins build metadata still exists.
+  docker exec jenkins test -s /var/jenkins_home/jobs/theog-gtr/builds/1/build.xml &&
+    echo "Jenkins build #1 is present"
+
+   In Harbor, open project theog-gtr, repository theog-gtr, and verify
+   that tag f44b823ffe31a860f4bba7aba85c4a1895ed062d still resolves to
+   sha256:ea9b1b517d4f8145782e62ccf98c755e853469082855c5e324a86902857272bd.
+
+   The rehearsal confirmed all these checks. Leave the launcher running
+   until you want to take down the endpoints again.
+
+9. VALIDATE AND RELOAD NGINX WITHOUT RESTARTING THE LAB
+-----------------------------------------------------
+
+Run these commands from Ubuntu WSL while wsl-local-lab-proxy is running.
+
+  # Edit a working copy in any editor. Copy it back in place so the
+  # running container keeps seeing the same bind-mounted file.
+  # Run this from the cloned Scripts- directory.
+  cp default.conf default.conf.new
+  # Edit default.conf.new and save your changes, then run:
+  cat default.conf.new > default.conf
+
+  # If you edited default.conf directly, confirm the live mount sees it.
+  # The hashes in the first column must match.
+  sha256sum default.conf
+  docker exec wsl-local-lab-proxy sha256sum /etc/nginx/conf.d/default.conf
+
+  # Validate the running container's full Nginx config. Reload only
+  # when validation passes. Existing workers keep serving during reload.
+  docker exec wsl-local-lab-proxy nginx -t &&
+    docker exec wsl-local-lab-proxy nginx -s reload
+
+  # Check the latest Nginx messages for reload errors.
+  docker logs --tail 25 wsl-local-lab-proxy
+
+  # Verify the five HTTPS routes using the local CA.
+  ca="${XDG_STATE_HOME:-$HOME/.local/state}/wsl-local-lab/ca.crt"
+  for route in 'jenkins /login' 'harbor /api/v2.0/health' \
+    'argocd /api/version' 'dashboard /' 'gtr /'; do
+    read -r site path <<< "$route"
+    curl --noproxy '*' --cacert "$ca" \
+      --resolve "$site.localhost:443:127.0.0.1" \
+      -fsSL --max-time 8 -o /dev/null -w "$site %{http_code}\n" \
+      "https://$site.localhost$path" || break
+  done
+
+Expected: five HTTP 200 responses. If nginx -t fails, correct the file
+and test again before reloading. If hashes differ, an editor may have
+replaced the host file instead of writing it in place. A reload would
+still read the old mounted file. The proxy needs to be relaunched to
+refresh the mount in that case. Routine in-place edits only need the
+validation and graceful reload above.
+
+At startup, start-local-lab.sh also checks the running proxy with nginx -t, reloads it with nginx -s reload and verifies all five HTTPS endpoints. Use the manual commands above after editing default.conf while the lab is running.
